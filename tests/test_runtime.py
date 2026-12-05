@@ -1,8 +1,13 @@
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
+from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 
+from pocket_wayfinder.__main__ import arguments, play
+from pocket_wayfinder.model import Decision, Observation
 from pocket_wayfinder.storage import Storage, campaign_lock
 from pocket_wayfinder.stream import GB_CLOCK, GB_FRAME_CYCLES, count_at_frame, fit_audio, private_encoder_preset, youtube_output
 
@@ -41,6 +46,132 @@ class StorageTests(unittest.TestCase):
         with TemporaryDirectory() as directory, campaign_lock(Path(directory)):
             with self.assertRaises(RuntimeError), campaign_lock(Path(directory)):
                 self.fail("second campaign acquired the same lock")
+
+    def test_start_request_is_scoped_to_the_waiting_run(self):
+        with TemporaryDirectory() as directory:
+            storage = Storage(Path(directory))
+            self.assertFalse(storage.request_start())
+            storage.set_status(phase="running", run_id="first", waiting_for_start=False)
+            self.assertFalse(storage.request_start())
+            storage.set_status(phase="running", run_id="first", waiting_for_start=True)
+            self.assertTrue(storage.request_start())
+            self.assertTrue(storage.should_start("first"))
+            self.assertFalse(storage.should_start("second"))
+
+
+class StartGateTests(unittest.TestCase):
+    def test_default_is_bounded_and_completion_mode_rejects_a_time_limit(self):
+        argv = ["pocket_wayfinder", "run", "--state-dir", "state", "--rom", "red.gb", "--capture"]
+        with patch("sys.argv", argv):
+            default = arguments()
+            self.assertEqual(default.minutes, 120)
+            self.assertFalse(default.until_complete)
+            self.assertFalse(default.wait_for_start)
+        with patch("sys.argv", [*argv, "--until-complete", "--wait-for-start"]):
+            unbounded = arguments()
+            self.assertIsNone(unbounded.minutes)
+            self.assertTrue(unbounded.until_complete)
+            self.assertTrue(unbounded.wait_for_start)
+        with (patch("sys.argv", [*argv, "--until-complete", "--minutes", "1"]),
+              patch("sys.stderr"), self.assertRaises(SystemExit) as error):
+            arguments()
+        self.assertEqual(error.exception.code, 2)
+
+    def test_gate_streams_before_release_and_accepts_a_stop_or_time_limit(self):
+        for request in ("start", "resumed", "stop", "stop_without_output", "timeout", "hall_of_fame", "hall_of_fame_missing_output",
+                        "hall_of_fame_reconnected", "hall_of_fame_lost_after_earlier_output",
+                        "hall_of_fame_partial_output"):
+            with self.subTest(request=request), TemporaryDirectory() as directory:
+                storage = Storage(Path(directory))
+                if request == "resumed":
+                    storage.release_start_gate("earlier")
+                clock = [0.0]
+                stop = Event()
+
+                def advance_time(delay):
+                    clock[0] += delay
+
+                emulator = Mock(sample_rate=48_000)
+                emulator.audio.return_value = b""
+                emulator.save.side_effect = lambda: str(emulator.tick.call_count).encode("ascii")
+                panel = Mock()
+                policy = Mock()
+                policy.dump.return_value = {}
+                policy.learn.return_value = True
+                policy.choose.return_value = Decision("a", "Goal", "Objetivo", "Act", "Agir")
+                encoder = Mock(output_frames=0)
+                replacement = Mock(output_frames=0)
+                complete = request.startswith("hall_of_fame")
+                reconnects = request in ("hall_of_fame_reconnected", "hall_of_fame_lost_after_earlier_output")
+                output_missing = request in ("hall_of_fame_missing_output", "hall_of_fame_lost_after_earlier_output")
+                partial_output = request == "hall_of_fame_partial_output"
+
+                def observe():
+                    flags = ("hall_of_fame",) if complete and emulator.tick.call_count >= 7 else ()
+                    return Observation(story_flags=flags)
+
+                def push(_audio, video):
+                    if reconnects and emulator.tick.call_count == 13:
+                        # Delayed progress for the queued pre-finale frames.
+                        encoder.output_frames = count_at_frame(12, 30)
+                        return False
+                    if video is not None and not output_missing and not reconnects and request != "stop_without_output":
+                        if not partial_output or emulator.tick.call_count <= 18:
+                            encoder.output_frames += 1
+                    if emulator.tick.call_count == 5 and not complete and request != "resumed":
+                        self.assertTrue(storage.status()["waiting_for_start"])
+                        if request != "stop_without_output":
+                            self.assertGreater(encoder.output_frames, 0)
+                        policy.choose.assert_not_called()
+                        emulator.press.assert_not_called()
+                        if request == "start":
+                            self.assertTrue(storage.request_start())
+                        elif request in ("stop", "stop_without_output"):
+                            self.assertTrue(storage.request_stop())
+                    if clock[0] > 25:
+                        stop.set()
+                    return True
+
+                def push_reconnected(_audio, video):
+                    if video is not None and not output_missing:
+                        replacement.output_frames += 1
+                    if clock[0] > 25:
+                        stop.set()
+                    return True
+
+                emulator.observe.side_effect = observe
+                encoder.push.side_effect = push
+                replacement.push.side_effect = push_reconnected
+                args = SimpleNamespace(minutes=None if complete else 0.04, capture=True,
+                                       wait_for_start=not complete, until_complete=complete)
+                with (patch("pocket_wayfinder.__main__.Encoder", side_effect=(encoder, replacement)),
+                      patch("pocket_wayfinder.__main__.monotonic", side_effect=lambda: clock[0]),
+                      patch("pocket_wayfinder.__main__.sleep", side_effect=advance_time)):
+                    if output_missing or partial_output:
+                        with self.assertRaisesRegex(RuntimeError, "did not report sufficient encoded finale output"):
+                            play(args, storage, "current", "ffmpeg", emulator, panel, policy, stop, None)
+                    else:
+                        play(args, storage, "current", "ffmpeg", emulator, panel, policy, stop, None)
+
+                if request in ("start", "resumed") or complete:
+                    policy.choose.assert_called()
+                    emulator.press.assert_called_with("a", 2)
+                else:
+                    policy.choose.assert_not_called()
+                    emulator.press.assert_not_called()
+                if complete:
+                    emulator.press.assert_called_once()
+                    emulator.save.assert_called_once()
+                    self.assertEqual(storage.load()[0], b"12")
+                    self.assertGreater(emulator.tick.call_count, 120)
+                    self.assertEqual(storage.status()["finale_output_frames"] == 0, output_missing)
+                if reconnects:
+                    self.assertEqual(storage.status()["segment"], 2)
+                    self.assertGreater(storage.status()["output_frames"], 0)
+                expected = "failed" if output_missing or partial_output else "completed" if complete else "stopped"
+                self.assertEqual(storage.status()["phase"], expected)
+                self.assertFalse(storage.status()["waiting_for_start"])
+                self.assertEqual(storage.start_gate_released(), request in ("start", "resumed"))
 
 
 class DestinationTests(unittest.TestCase):

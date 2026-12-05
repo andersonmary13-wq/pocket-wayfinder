@@ -103,6 +103,23 @@ class Storage:
     def set_status(self, **fields) -> None:
         write_json(self.directory / "status.json", {"updated_at": utc_now(), **fields})
 
+    def request_start(self) -> bool:
+        status = self.status()
+        if status.get("phase") != "running" or status.get("waiting_for_start") is not True:
+            return False
+        write_json(self.directory / "start-request", {"run_id": status["run_id"]})
+        return True
+
+    def should_start(self, run_id: str) -> bool:
+        path = self.directory / "start-request"
+        return path.exists() and json.loads(path.read_text(encoding="utf-8"))["run_id"] == run_id
+
+    def start_gate_released(self) -> bool:
+        return (self.directory / "start-accepted").is_file()
+
+    def release_start_gate(self, run_id: str) -> None:
+        write_json(self.directory / "start-accepted", {"run_id": run_id})
+
     def request_stop(self) -> bool:
         status = self.status()
         if status.get("phase") != "running":

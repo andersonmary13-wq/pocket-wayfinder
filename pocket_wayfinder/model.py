@@ -7,18 +7,32 @@ BUTTONS = frozenset((*DIRECTIONS, "a", "b", "start", "select", "wait"))
 
 
 @dataclass(frozen=True)
+class Move:
+    """Base hit chance and type matchup for a cartridge move."""
+
+    name: str
+    pp: int
+    power: int
+    effectiveness: float = 1.0
+    accuracy: float = 1.0
+    stab: bool = False
+    type_id: int | None = None
+    damage_estimate: int | None = None
+
+
+@dataclass(frozen=True)
 class TeamMember:
     name: str
     level: int
     hp: int
     max_hp: int
-
-
-@dataclass(frozen=True)
-class Move:
-    name: str
-    pp: int
-    power: int
+    moves: tuple[Move, ...] = ()
+    can_learn_cut: bool = False
+    can_learn_dig: bool = False
+    status: int = 0  # Sleep turns in bits 0–2; poison, burn, freeze, paralysis in bits 3–6.
+    can_learn_surf: bool = False
+    can_learn_strength: bool = False
+    can_learn_bubble_beam: bool = False
 
 
 @dataclass(frozen=True)
@@ -41,6 +55,23 @@ class Observation:
     message: str = ""
     inventory: tuple[str, ...] = ()
     story_flags: tuple[str, ...] = ()
+    map_width: int = 0
+    map_height: int = 0
+    last_outdoor: int | None = None
+    cuttable_ahead: bool = False
+    terrain_changes: tuple[tuple[int, int, bool], ...] = ()
+    enemy_status: int = 0
+    safari_steps_remaining: int | None = None
+    surfing: bool = False
+    strength_active: bool = False
+    boulders: tuple[tuple[int, int], ...] = ()
+    viridian_aisle_blocked: bool = False
+    last_blackout_map: int | None = None
+    map_blocks: bytes = b""
+    inventory_quantities: tuple[int, ...] = ()
+    money: int | None = None
+    shop_item_id: int | None = None
+    shop_quantity: int | None = None
 
     @property
     def position(self) -> tuple[int, int, int]:
